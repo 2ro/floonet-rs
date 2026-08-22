@@ -15,6 +15,9 @@
 //!   * `wallet_auth_to_write`  NIP-42 required to publish.
 //!   * `wallet_recipient_only_reads`  with `nip42_dms` on, only the
 //!     authenticated recipient (or the wrap's author) is served the wrap.
+//!   * `wallet_multi_identity_recipient_reads`  with `nip42_dms` on, an
+//!     event listing several recipients reaches whichever of them the
+//!     connection authenticated as, not only the first `p` tag.
 //!   * `wallet_registers_a_name`  NIP-98 registration on the built-in name
 //!     authority, no GoblinPay involved.
 
@@ -310,6 +313,85 @@ async fn wallet_recipient_only_reads() -> Result<()> {
         "a non-recipient must not receive the gift wrap"
     );
     stranger_client.shutdown().await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wallet_multi_identity_recipient_reads() -> Result<()> {
+    // A gift wrap may carry only one `p` tag (the write-side shape guard
+    // enforces it), so the multi-recipient case is exercised here on kind 4,
+    // which the read gate covers alike. The wallet's contract is the same:
+    // one connection, several of its own identities on one `#p` filter.
+    let relay = IsolatedRelay::start(|settings| {
+        settings.info.relay_url = Some("ws://127.0.0.1/".to_owned());
+        settings.authorization.nip42_auth = true;
+        settings.authorization.nip42_dms = true;
+        let mut kinds = floonet_rs::admission::DEFAULT_ALLOWED_KINDS.to_vec();
+        kinds.push(4);
+        settings.limits.event_kind_allowlist = Some(kinds);
+    })?;
+    common::wait_for_healthy_relay(&relay.relay).await?;
+
+    let sender = Keys::generate();
+    // Two identities of one wallet, listed in this order on the event.
+    let first = Keys::generate();
+    let second = Keys::generate();
+    let stranger = Keys::generate();
+
+    let sender_client = wallet_client(relay.port(), &sender, false).await?;
+    let addressed = EventBuilder::new(Kind::from(4u16), "envelope").tags([
+        Tag::public_key(first.public_key()),
+        Tag::public_key(second.public_key()),
+    ]);
+    let event = sender_client.sign_event_builder(addressed).await?;
+    let (accepted, reason) = publish(&sender_client, &event).await?;
+    assert!(
+        accepted,
+        "two-recipient event must be accepted, got {reason:?}"
+    );
+    sender_client.shutdown().await;
+
+    // The wallet's real filter: one subscription listing every identity.
+    let filter = Filter::new()
+        .kind(Kind::from(4u16))
+        .pubkeys(vec![first.public_key(), second.public_key()]);
+
+    // The identity that is not the first `p` tag is still a recipient.
+    let client = wallet_client(relay.port(), &second, true).await?;
+    let found = client.fetch_events(filter.clone(), NET_TIMEOUT).await?;
+    assert!(
+        found.iter().any(|e| e.id == event.id),
+        "a recipient listed after the first `p` must receive the event"
+    );
+    client.shutdown().await;
+
+    // The first `p` tag is served exactly as before.
+    let client = wallet_client(relay.port(), &first, true).await?;
+    let found = client.fetch_events(filter.clone(), NET_TIMEOUT).await?;
+    assert!(
+        found.iter().any(|e| e.id == event.id),
+        "the first recipient must still receive the event"
+    );
+    client.shutdown().await;
+
+    // Someone who is not addressed at all is served nothing.
+    let client = wallet_client(relay.port(), &stranger, true).await?;
+    let found = client.fetch_events(filter.clone(), NET_TIMEOUT).await?;
+    assert!(
+        !found.iter().any(|e| e.id == event.id),
+        "a non-recipient must not receive the event"
+    );
+    client.shutdown().await;
+
+    // And neither is a connection that never authenticated.
+    let client = wallet_client(relay.port(), &Keys::generate(), false).await?;
+    let found = client.fetch_events(filter, NET_TIMEOUT).await?;
+    assert!(
+        !found.iter().any(|e| e.id == event.id),
+        "an unauthenticated connection must not receive the event"
+    );
+    client.shutdown().await;
 
     Ok(())
 }

@@ -1662,3 +1662,151 @@ pub struct NostrMetrics {
     pub cmd_close: IntCounter,       // count of CLOSE commands received
     pub cmd_auth: IntCounter,        // count of AUTH commands received
 }
+
+/// The recipient read gate ([`allowed_to_send`]) under `nip42_dms`.
+///
+/// The gate is decided per frame against the connection's NIP-42 pubkey, so
+/// it is unit tested here rather than through the wire: the multi-recipient
+/// case cannot be published as a gift wrap at all (the write-side
+/// `GiftWrapRetention` policy accepts exactly one `p` tag on a 1059), and
+/// the wire behaviour for the kinds that can carry several recipients is
+/// covered by `tests/goblin_interop.rs`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin_hashes::hex::ToHex;
+    use bitcoin_hashes::{sha256, Hash};
+    use secp256k1::{rand, KeyPair, Secp256k1, XOnlyPublicKey};
+
+    /// The relay URL both sides of the NIP-42 handshake agree on.
+    const RELAY: &str = "wss://relay.example.com/";
+    /// Two recipients that never authenticate, so their keys need no secret.
+    const ALICE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const BOB: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn dm_settings() -> Settings {
+        let mut settings = Settings::default();
+        settings.authorization.nip42_auth = true;
+        settings.authorization.nip42_dms = true;
+        settings
+    }
+
+    /// A connection that has completed NIP-42, plus the pubkey it
+    /// authenticated as.
+    fn authed_conn() -> (conn::ClientConn, String) {
+        let mut client_conn = conn::ClientConn::new("127.0.0.1".to_owned());
+        client_conn.generate_auth_challenge();
+        let challenge = client_conn.auth_challenge().unwrap().clone();
+
+        let secp = Secp256k1::new();
+        let key_pair = KeyPair::new(&secp, &mut rand::thread_rng());
+        let pubkey = XOnlyPublicKey::from_keypair(&key_pair).to_hex();
+        let mut event = Event {
+            id: "0".to_owned(),
+            pubkey: pubkey.clone(),
+            delegated_by: None,
+            created_at: crate::utils::unix_time(),
+            kind: 22242,
+            tags: vec![
+                vec!["challenge".to_owned(), challenge],
+                vec!["relay".to_owned(), RELAY.to_owned()],
+            ],
+            content: String::new(),
+            sig: "0".to_owned(),
+            tagidx: None,
+        };
+        let canonical = event.to_canonical().unwrap();
+        let digest: sha256::Hash = sha256::Hash::hash(canonical.as_bytes());
+        let msg = secp256k1::Message::from_slice(digest.as_ref()).unwrap();
+        event.id = format!("{digest:x}");
+        event.sig = secp.sign_schnorr(&msg, &key_pair).to_hex();
+
+        client_conn.authenticate(&event, RELAY).unwrap();
+        (client_conn, pubkey)
+    }
+
+    /// A restricted-kind event as it comes off the database: the gate only
+    /// ever reads the JSON, never the signature.
+    fn restricted_event(kind: u64, author: &str, recipients: &[&str]) -> String {
+        let tags: Vec<Vec<String>> = recipients
+            .iter()
+            .map(|p| vec!["p".to_owned(), (*p).to_owned()])
+            .collect();
+        json!({
+            "id": "0".repeat(64),
+            "pubkey": author,
+            "created_at": 0,
+            "kind": kind,
+            "tags": tags,
+            "content": "",
+            "sig": "0".repeat(128),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn dm_gate_serves_any_authenticated_recipient() {
+        // The Goblin wallet holds several identities at once; a wrap listing
+        // them all must reach the one this connection authenticated as, even
+        // when it is not the first `p` tag.
+        let (conn, pubkey) = authed_conn();
+        for kind in [4u64, 44, 1059] {
+            let event = restricted_event(kind, ALICE, &[ALICE, &pubkey]);
+            assert!(
+                allowed_to_send(&event, &conn, &dm_settings()),
+                "kind {kind} addressed to a later `p` must reach that recipient"
+            );
+        }
+    }
+
+    #[test]
+    fn dm_gate_serves_the_first_recipient() {
+        let (conn, pubkey) = authed_conn();
+        let event = restricted_event(1059, ALICE, &[&pubkey, BOB]);
+        assert!(allowed_to_send(&event, &conn, &dm_settings()));
+    }
+
+    #[test]
+    fn dm_gate_serves_the_author() {
+        let (conn, pubkey) = authed_conn();
+        let event = restricted_event(1059, &pubkey, &[ALICE, BOB]);
+        assert!(allowed_to_send(&event, &conn, &dm_settings()));
+    }
+
+    #[test]
+    fn dm_gate_denies_a_non_recipient() {
+        let (conn, _) = authed_conn();
+        let event = restricted_event(1059, ALICE, &[ALICE, BOB]);
+        assert!(!allowed_to_send(&event, &conn, &dm_settings()));
+    }
+
+    #[test]
+    fn dm_gate_denies_an_unauthenticated_connection() {
+        let conn = conn::ClientConn::new("127.0.0.1".to_owned());
+        let event = restricted_event(1059, ALICE, &[ALICE, BOB]);
+        assert!(!allowed_to_send(&event, &conn, &dm_settings()));
+    }
+
+    #[test]
+    fn dm_gate_denies_an_event_without_recipients() {
+        // Unchanged: a restricted-kind event carrying no `p` tag at all is
+        // withheld from everyone, its own author included.
+        let (conn, pubkey) = authed_conn();
+        let event = restricted_event(1059, &pubkey, &[]);
+        assert!(!allowed_to_send(&event, &conn, &dm_settings()));
+    }
+
+    #[test]
+    fn dm_gate_ignores_unrestricted_kinds() {
+        let conn = conn::ClientConn::new("127.0.0.1".to_owned());
+        let event = restricted_event(1, ALICE, &[]);
+        assert!(allowed_to_send(&event, &conn, &dm_settings()));
+    }
+
+    #[test]
+    fn dm_gate_is_off_when_nip42_dms_is_off() {
+        let conn = conn::ClientConn::new("127.0.0.1".to_owned());
+        let event = restricted_event(1059, ALICE, &[ALICE, BOB]);
+        assert!(allowed_to_send(&event, &conn, &Settings::default()));
+    }
+}
