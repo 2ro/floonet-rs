@@ -65,6 +65,9 @@ tikv-jemallocator = "0.5"
 
 [dev-dependencies]
 anyhow = "1"
+# The Goblin wallet's own client library, used by tests/goblin_interop.rs to
+# drive this relay exactly the way the wallet does.
+nostr-sdk = { version = "0.44", default-features = false, features = ["nip59", "nip98"] }
 
 [build-dependencies]
 tonic-build = { version="0.8.3", features = ["prost"] }
