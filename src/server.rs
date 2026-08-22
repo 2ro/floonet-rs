@@ -1158,11 +1158,18 @@ fn allowed_to_send(event_str: &str, conn: &conn::ClientConn, settings: &Settings
         match serde_json::from_str::<Event>(event_str) {
             Ok(event) => {
                 if event.kind == 4 || event.kind == 44 || event.kind == 1059 {
-                    match (conn.auth_pubkey(), event.tag_values_by_name("p").first()) {
-                        (Some(auth_pubkey), Some(recipient_pubkey)) => {
-                            recipient_pubkey == auth_pubkey || &event.pubkey == auth_pubkey
+                    // Every `p` tag counts, not just the first: the Goblin
+                    // wallet is multi-identity, so one connection speaks for
+                    // whichever of its own pubkeys it authenticated as, and an
+                    // event addressed to several identities must reach that
+                    // one wherever it sits in the tag list.
+                    let recipients = event.tag_values_by_name("p");
+                    match conn.auth_pubkey() {
+                        Some(auth_pubkey) if !recipients.is_empty() => {
+                            recipients.iter().any(|r| r == auth_pubkey)
+                                || &event.pubkey == auth_pubkey
                         }
-                        (_, _) => false,
+                        _ => false,
                     }
                 } else {
                     true
