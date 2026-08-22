@@ -29,7 +29,7 @@ use tokio::task;
 use tracing::{debug, info, trace, warn};
 
 use crate::repo::{now_jitter, NostrRepo};
-use nostr::key::Keys;
+use nostr::PublicKey;
 
 pub type SqlitePool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 pub type PooledConnection = r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>;
@@ -730,8 +730,8 @@ impl NostrRepo for SqliteRepo {
     }
 
     /// Create account
-    async fn create_account(&self, pub_key: &Keys) -> Result<bool> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn create_account(&self, pub_key: &PublicKey) -> Result<bool> {
+        let pub_key = pub_key.to_hex();
 
         let mut conn = self.write_pool.get()?;
         let ins_count =  tokio::task::spawn_blocking(move || {
@@ -756,8 +756,8 @@ impl NostrRepo for SqliteRepo {
     }
 
     /// Admit account
-    async fn admit_account(&self, pub_key: &Keys, admission_cost: u64) -> Result<()> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn admit_account(&self, pub_key: &PublicKey, admission_cost: u64) -> Result<()> {
+        let pub_key = pub_key.to_hex();
         let mut conn = self.write_pool.get()?;
         let pub_key = pub_key.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -775,8 +775,8 @@ impl NostrRepo for SqliteRepo {
     }
 
     /// Gets if the account is admitted and balance
-    async fn get_account_balance(&self, pub_key: &Keys) -> Result<(bool, u64)> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn get_account_balance(&self, pub_key: &PublicKey) -> Result<(bool, u64)> {
+        let pub_key = pub_key.to_hex();
         let mut conn = self.write_pool.get()?;
         let pub_key = pub_key.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -797,11 +797,11 @@ impl NostrRepo for SqliteRepo {
     /// Update account balance
     async fn update_account_balance(
         &self,
-        pub_key: &Keys,
+        pub_key: &PublicKey,
         positive: bool,
         new_balance: u64,
     ) -> Result<()> {
-        let pub_key = pub_key.public_key().to_string();
+        let pub_key = pub_key.to_hex();
 
         let mut conn = self.write_pool.get()?;
         tokio::task::spawn_blocking(move || {
@@ -823,8 +823,12 @@ impl NostrRepo for SqliteRepo {
     }
 
     /// Create invoice record
-    async fn create_invoice_record(&self, pub_key: &Keys, invoice_info: InvoiceInfo) -> Result<()> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn create_invoice_record(
+        &self,
+        pub_key: &PublicKey,
+        invoice_info: InvoiceInfo,
+    ) -> Result<()> {
+        let pub_key = pub_key.to_hex();
         let pub_key = pub_key.to_owned();
         let mut conn = self.write_pool.get()?;
         tokio::task::spawn_blocking(move || {
@@ -894,11 +898,11 @@ impl NostrRepo for SqliteRepo {
 
     /// Get the most recent invoice for a given pubkey
     /// invoice must be unpaid and not expired
-    async fn get_unpaid_invoice(&self, pubkey: &Keys) -> Result<Option<InvoiceInfo>> {
+    async fn get_unpaid_invoice(&self, pubkey: &PublicKey) -> Result<Option<InvoiceInfo>> {
         let mut conn = self.write_pool.get()?;
 
         let pubkey = pubkey.to_owned();
-        let pubkey_str = pubkey.clone().public_key().to_string();
+        let pubkey_str = pubkey.to_hex();
         let (payment_hash, invoice, amount, description) = tokio::task::spawn_blocking(move || {
             let tx = conn.transaction()?;
 
@@ -922,7 +926,7 @@ LIMIT 1;
         .await??;
 
         Ok(Some(InvoiceInfo {
-            pubkey: pubkey.public_key().to_string(),
+            pubkey: pubkey.to_hex(),
             payment_hash,
             bolt11: invoice,
             amount,

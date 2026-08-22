@@ -32,8 +32,7 @@ use crate::repo::NostrRepo;
 use crate::utils::unix_time;
 use hyper::body::HttpBody;
 use hyper::{Body, Method, Request, Response, StatusCode};
-use nostr::key::FromPkStr;
-use nostr::Keys;
+use nostr::PublicKey;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -573,7 +572,7 @@ impl Authority {
         else {
             return None;
         };
-        let keys = match Keys::from_pk_str(pubkey) {
+        let keys = match crate::utils::parse_pubkey(pubkey) {
             Ok(k) => k,
             Err(_) => {
                 return Some(json_response(
@@ -636,7 +635,7 @@ impl Authority {
     async fn new_invoice(
         &self,
         processor: &Arc<dyn PaymentProcessor>,
-        keys: &Keys,
+        keys: &PublicKey,
         price_grin: f64,
         price_nanogrin: u64,
     ) -> Response<Body> {

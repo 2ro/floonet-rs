@@ -9,8 +9,8 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use async_trait::async_trait;
-use nostr::key::{FromPkStr, FromSkStr};
-use nostr::{key::Keys, Event as NostrEvent, EventBuilder};
+use nostr::nips::nip04;
+use nostr::{Event as NostrEvent, EventBuilder, Keys, Kind, PublicKey, Tag};
 
 pub mod cln_rest;
 pub mod goblinpay;
@@ -37,7 +37,7 @@ pub struct Payment {
 #[async_trait]
 pub trait PaymentProcessor: Send + Sync {
     /// Get invoice from processor
-    async fn get_invoice(&self, keys: &Keys, amount: u64) -> Result<InvoiceInfo, Error>;
+    async fn get_invoice(&self, keys: &PublicKey, amount: u64) -> Result<InvoiceInfo, Error>;
     /// Check payment status of an invoice
     async fn check_invoice(&self, payment_hash: &str) -> Result<InvoiceStatus, Error>;
 }
@@ -97,6 +97,24 @@ pub enum PaymentMessage {
     InvoicePaid(String),
 }
 
+/// A NIP-04 encrypted direct message (kind 4), signed by `sender`.
+///
+/// nostr 0.18 shipped `EventBuilder::new_encrypted_direct_msg`; 0.44 dropped
+/// it along with the rest of the deprecated NIP-04 builder surface. The
+/// event this builds is the same shape 0.18 produced: kind 4, NIP-04
+/// ciphertext as content, and exactly one `["p", <recipient hex>]` tag.
+fn encrypted_direct_msg(
+    sender: &Keys,
+    receiver: &PublicKey,
+    content: &str,
+) -> Result<NostrEvent, nostr::event::builder::Error> {
+    let ciphertext = nip04::encrypt(sender.secret_key(), receiver, content)
+        .map_err(nostr::event::builder::Error::NIP04)?;
+    EventBuilder::new(Kind::EncryptedDirectMessage, ciphertext)
+        .tag(Tag::public_key(*receiver))
+        .sign_with_keys(sender)
+}
+
 impl Payment {
     pub fn new(
         repo: Arc<dyn NostrRepo>,
@@ -109,7 +127,7 @@ impl Payment {
 
         // Create nostr key from sk string
         let nostr_keys = if let Some(secret_key) = &settings.pay_to_relay.secret_key {
-            Some(Keys::from_sk_str(secret_key)?)
+            Some(Keys::parse(secret_key)?)
         } else {
             None
         };
@@ -161,7 +179,7 @@ impl Payment {
                     // Gets the most recent unpaid invoice from database
                     // Checks LNbits to verify if paid/unpaid
                     Ok(PaymentMessage::CheckAccount(pubkey)) => {
-                        let keys = Keys::from_pk_str(&pubkey)?;
+                        let keys = crate::utils::parse_pubkey(&pubkey)?;
 
                         if let Ok(Some(invoice_info)) = self.repo.get_unpaid_invoice(&keys).await {
                             match self.check_invoice_status(&invoice_info.payment_hash).await? {
@@ -185,7 +203,7 @@ impl Payment {
                                 .update_invoice(&payment_hash, InvoiceStatus::Paid)
                                 .await?;
 
-                            let key = Keys::from_pk_str(&pubkey)?;
+                            let key = crate::utils::parse_pubkey(&pubkey)?;
                             self.repo.admit_account(&key, self.settings.pay_to_relay.admission_cost).await?;
                         }
                     }
@@ -214,22 +232,18 @@ impl Payment {
         };
 
         // Create Nostr key from pk
-        let key = Keys::from_pk_str(pubkey)?;
-
-        let pubkey = key.public_key();
+        let pubkey = crate::utils::parse_pubkey(pubkey)?;
 
         // Event DM with terms of service
-        let message_event: NostrEvent = EventBuilder::new_encrypted_direct_msg(
+        let message_event: NostrEvent = encrypted_direct_msg(
             nostr_keys,
-            pubkey,
+            &pubkey,
             &self.settings.pay_to_relay.terms_message,
-        )?
-        .to_event(nostr_keys)?;
+        )?;
 
         // Event DM with invoice
         let invoice_event: NostrEvent =
-            EventBuilder::new_encrypted_direct_msg(nostr_keys, pubkey, &invoice_info.bolt11)?
-                .to_event(nostr_keys)?;
+            encrypted_direct_msg(nostr_keys, &pubkey, &invoice_info.bolt11)?;
 
         // Persist DM events to DB
         self.repo.write_event(&message_event.clone().into()).await?;
@@ -250,14 +264,14 @@ impl Payment {
         // This avoids recreating admission invoices
         // I think it will continue to send DMs with the invoice
         // If client continues to try and write to the relay (will be same invoice)
-        let key = Keys::from_pk_str(pubkey)?;
+        let key = crate::utils::parse_pubkey(pubkey)?;
         if !self.repo.create_account(&key).await? {
             if let Ok(Some(invoice_info)) = self.repo.get_unpaid_invoice(&key).await {
                 return Ok(invoice_info);
             }
         }
 
-        let key = Keys::from_pk_str(pubkey)?;
+        let key = crate::utils::parse_pubkey(pubkey)?;
 
         let invoice_info = self.processor.get_invoice(&key, amount).await?;
 

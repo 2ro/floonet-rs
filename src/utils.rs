@@ -1,5 +1,6 @@
 //! Common utility functions
 use bech32::FromBase32;
+use nostr::nips::nip19::FromBech32;
 use std::time::SystemTime;
 use url::Url;
 
@@ -16,6 +17,25 @@ pub fn unix_time() -> u64 {
 #[must_use]
 pub fn is_hex(s: &str) -> bool {
     s.chars().all(|x| char::is_ascii_hexdigit(&x))
+}
+
+/// Parse a `hex` or `bech32` public key, keeping the exact contract nostr
+/// 0.18's `Keys::from_pk_str` had.
+///
+/// nostr 0.44 offers `PublicKey::parse`, but it is wider: it also accepts
+/// NIP-21 `nostr:` URIs. Its `PublicKey::from_hex` is wider in the other
+/// direction: it decodes 32 bytes without checking they form a real x-only
+/// curve point. 0.18 took hex or bech32 only and validated the point, so a
+/// key the relay used to refuse must still be refused here.
+pub fn parse_pubkey(public_key: &str) -> Result<nostr::PublicKey, nostr::key::Error> {
+    let key = match nostr::PublicKey::from_hex(public_key) {
+        Ok(key) => key,
+        Err(_) => nostr::PublicKey::from_bech32(public_key)
+            .map_err(|_| nostr::key::Error::InvalidPublicKey)?,
+    };
+    // 32 well-formed bytes are not necessarily a public key.
+    key.xonly()?;
+    Ok(key)
 }
 
 /// Check if string is a nip19 string

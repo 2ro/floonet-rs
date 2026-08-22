@@ -26,7 +26,7 @@ use http::Uri;
 use hyper::client::connect::HttpConnector;
 use hyper::Client;
 use hyper_rustls::HttpsConnector;
-use nostr::Keys;
+use nostr::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use async_trait::async_trait;
@@ -93,8 +93,8 @@ impl GoblinPayPaymentProcessor {
 #[async_trait]
 impl PaymentProcessor for GoblinPayPaymentProcessor {
     /// Create a GoblinPay invoice for `amount` nanogrin.
-    async fn get_invoice(&self, key: &Keys, amount: u64) -> Result<InvoiceInfo, Error> {
-        let pubkey = key.public_key().to_string();
+    async fn get_invoice(&self, key: &PublicKey, amount: u64) -> Result<InvoiceInfo, Error> {
+        let pubkey = key.to_hex();
         let memo = format!("floonet relay: {pubkey}");
         let body = CreateInvoiceBody {
             amount_grin: amount,

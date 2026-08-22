@@ -13,7 +13,7 @@ use async_std::stream::StreamExt;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use itertools::Itertools;
-use nostr::key::Keys;
+use nostr::PublicKey;
 use sqlx::postgres::PgRow;
 use sqlx::Error::RowNotFound;
 use sqlx::{Error, Execute, FromRow, Postgres, QueryBuilder, Row};
@@ -553,8 +553,8 @@ ON CONFLICT (id) DO NOTHING"#,
             .ok_or(error::Error::SqlxError(RowNotFound))
     }
 
-    async fn create_account(&self, pub_key: &Keys) -> Result<bool> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn create_account(&self, pub_key: &PublicKey) -> Result<bool> {
+        let pub_key = pub_key.to_hex();
         let mut tx = self.conn_write.begin().await?;
 
         let result = sqlx::query("INSERT INTO account (pubkey, balance) VALUES ($1, 0);")
@@ -574,8 +574,8 @@ ON CONFLICT (id) DO NOTHING"#,
     }
 
     /// Admit account
-    async fn admit_account(&self, pub_key: &Keys, admission_cost: u64) -> Result<()> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn admit_account(&self, pub_key: &PublicKey, admission_cost: u64) -> Result<()> {
+        let pub_key = pub_key.to_hex();
         sqlx::query(
             "UPDATE account SET is_admitted = TRUE, balance = balance - $1 WHERE pubkey = $2",
         )
@@ -587,8 +587,8 @@ ON CONFLICT (id) DO NOTHING"#,
     }
 
     /// Gets if the account is admitted and balance
-    async fn get_account_balance(&self, pub_key: &Keys) -> Result<(bool, u64)> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn get_account_balance(&self, pub_key: &PublicKey) -> Result<(bool, u64)> {
+        let pub_key = pub_key.to_hex();
         let query = r#"SELECT
             is_admitted,
             balance
@@ -608,11 +608,11 @@ ON CONFLICT (id) DO NOTHING"#,
     /// Update account balance
     async fn update_account_balance(
         &self,
-        pub_key: &Keys,
+        pub_key: &PublicKey,
         positive: bool,
         new_balance: u64,
     ) -> Result<()> {
-        let pub_key = pub_key.public_key().to_string();
+        let pub_key = pub_key.to_hex();
         match positive {
             true => {
                 sqlx::query("UPDATE account SET balance = balance + $1 WHERE pubkey = $2")
@@ -633,8 +633,12 @@ ON CONFLICT (id) DO NOTHING"#,
     }
 
     /// Create invoice record
-    async fn create_invoice_record(&self, pub_key: &Keys, invoice_info: InvoiceInfo) -> Result<()> {
-        let pub_key = pub_key.public_key().to_string();
+    async fn create_invoice_record(
+        &self,
+        pub_key: &PublicKey,
+        invoice_info: InvoiceInfo,
+    ) -> Result<()> {
+        let pub_key = pub_key.to_hex();
         let mut tx = self.conn_write.begin().await?;
 
         sqlx::query(
@@ -692,7 +696,7 @@ ON CONFLICT (id) DO NOTHING"#,
 
     /// Get the most recent invoice for a given pubkey
     /// invoice must be unpaid and not expired
-    async fn get_unpaid_invoice(&self, pubkey: &Keys) -> Result<Option<InvoiceInfo>> {
+    async fn get_unpaid_invoice(&self, pubkey: &PublicKey) -> Result<Option<InvoiceInfo>> {
         let query = r#"
 SELECT amount, payment_hash, description, invoice
 FROM invoice
@@ -701,13 +705,13 @@ ORDER BY created_at DESC
 LIMIT 1;
         "#;
         match sqlx::query_as::<_, (i64, String, String, String)>(query)
-            .bind(pubkey.public_key().to_string())
+            .bind(pubkey.to_hex())
             .fetch_optional(&self.conn_write)
             .await
             .unwrap()
         {
             Some((amount, payment_hash, description, invoice)) => Ok(Some(InvoiceInfo {
-                pubkey: pubkey.public_key().to_string(),
+                pubkey: pubkey.to_hex(),
                 payment_hash,
                 bolt11: invoice,
                 amount: amount as u64,

@@ -6,7 +6,7 @@ use crate::payment::{InvoiceInfo, InvoiceStatus};
 use crate::subscription::Subscription;
 use crate::utils::unix_time;
 use async_trait::async_trait;
-use nostr::Keys;
+use nostr::PublicKey;
 use rand::Rng;
 
 pub mod postgres;
@@ -61,31 +61,31 @@ pub trait NostrRepo: Send + Sync {
     async fn get_oldest_user_verification(&self, before: u64) -> Result<VerificationRecord>;
 
     /// Create a new account
-    async fn create_account(&self, pubkey: &Keys) -> Result<bool>;
+    async fn create_account(&self, pubkey: &PublicKey) -> Result<bool>;
 
     /// Admit an account
-    async fn admit_account(&self, pubkey: &Keys, admission_cost: u64) -> Result<()>;
+    async fn admit_account(&self, pubkey: &PublicKey, admission_cost: u64) -> Result<()>;
 
     /// Gets user balance if they are an admitted pubkey
-    async fn get_account_balance(&self, pubkey: &Keys) -> Result<(bool, u64)>;
+    async fn get_account_balance(&self, pubkey: &PublicKey) -> Result<(bool, u64)>;
 
     /// Update account balance
     async fn update_account_balance(
         &self,
-        pub_key: &Keys,
+        pub_key: &PublicKey,
         positive: bool,
         new_balance: u64,
     ) -> Result<()>;
 
     /// Create invoice record
-    async fn create_invoice_record(&self, pubkey: &Keys, invoice_info: InvoiceInfo) -> Result<()>;
+    async fn create_invoice_record(&self, pubkey: &PublicKey, invoice_info: InvoiceInfo) -> Result<()>;
 
     /// Update Invoice for given payment hash
     async fn update_invoice(&self, payment_hash: &str, status: InvoiceStatus) -> Result<String>;
 
     /// Get the most recent invoice for a given pubkey
     /// invoice must be unpaid and not expired
-    async fn get_unpaid_invoice(&self, pubkey: &Keys) -> Result<Option<InvoiceInfo>>;
+    async fn get_unpaid_invoice(&self, pubkey: &PublicKey) -> Result<Option<InvoiceInfo>>;
 }
 
 // Current time, with a slight forward jitter in seconds

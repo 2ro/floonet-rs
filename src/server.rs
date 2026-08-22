@@ -32,8 +32,6 @@ use hyper::upgrade::Upgraded;
 use hyper::{
     header, server::conn::AddrStream, upgrade, Body, Request, Response, Server, StatusCode,
 };
-use nostr::key::FromPkStr;
-use nostr::key::Keys;
 use prometheus::IntCounterVec;
 use prometheus::IntGauge;
 use prometheus::{Encoder, Histogram, HistogramOpts, IntCounter, Opts, Registry, TextEncoder};
@@ -459,7 +457,7 @@ p{{color:#9A988F;margin:8px 0}}
 
             // Checks key is valid
             let pubkey = pubkey.unwrap();
-            let key = Keys::from_pk_str(&pubkey);
+            let key = crate::utils::parse_pubkey(&pubkey);
             if key.is_err() {
                 return Ok(Response::builder()
                     .status(401)
@@ -654,7 +652,7 @@ p{{color:#9A988F;margin:8px 0}}
 
             // Checks key is valid
             let pubkey = pubkey.unwrap();
-            let key = Keys::from_pk_str(&pubkey);
+            let key = crate::utils::parse_pubkey(&pubkey);
             if key.is_err() {
                 return Ok(Response::builder()
                     .status(401)
