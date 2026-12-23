@@ -1,0 +1,5 @@
+# sqlx 0.6 does not compile on the newest Rust releases (seen on 1.100).
+# Lift this pin when sqlx is upgraded.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy"]

@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1-bookworm as builder
+FROM docker.io/library/rust:1.97.0-bookworm as builder
 ARG CARGO_LOG
 RUN apt-get update \
     && apt-get install -y cmake protobuf-compiler \
