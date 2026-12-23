@@ -2,7 +2,7 @@ use crate::db::QueryResult;
 use crate::error::Result;
 use crate::event::Event;
 use crate::nip05::VerificationRecord;
-use crate::payment::{InvoiceInfo, InvoiceStatus};
+use crate::payment::InvoiceInfo;
 use crate::subscription::Subscription;
 use crate::utils::unix_time;
 use async_trait::async_trait;
@@ -63,9 +63,6 @@ pub trait NostrRepo: Send + Sync {
     /// Create a new account
     async fn create_account(&self, pubkey: &PublicKey) -> Result<bool>;
 
-    /// Admit an account
-    async fn admit_account(&self, pubkey: &PublicKey, admission_cost: u64) -> Result<()>;
-
     /// Gets user balance if they are an admitted pubkey
     async fn get_account_balance(&self, pubkey: &PublicKey) -> Result<(bool, u64)>;
 
@@ -80,8 +77,17 @@ pub trait NostrRepo: Send + Sync {
     /// Create invoice record
     async fn create_invoice_record(&self, pubkey: &PublicKey, invoice_info: InvoiceInfo) -> Result<()>;
 
-    /// Update Invoice for given payment hash
-    async fn update_invoice(&self, payment_hash: &str, status: InvoiceStatus) -> Result<String>;
+    /// Settle a paid invoice and admit its account, in one transaction.
+    ///
+    /// Idempotent: only the first call for an invoice changes the account, so
+    /// a repeated payment notification never charges or credits twice. The
+    /// first settled invoice pays the admission; anything above
+    /// `admission_cost` (and any later invoice in full) becomes balance.
+    /// Returns the invoice's pubkey.
+    async fn settle_invoice(&self, payment_hash: &str, admission_cost: u64) -> Result<String>;
+
+    /// Mark an unpaid invoice as expired. Never touches a paid invoice.
+    async fn expire_invoice(&self, payment_hash: &str) -> Result<()>;
 
     /// Get the most recent invoice for a given pubkey
     /// invoice must be unpaid and not expired

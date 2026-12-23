@@ -595,10 +595,9 @@ impl Authority {
                 Ok(InvoiceStatus::Paid) => {
                     if self
                         .repo
-                        .update_invoice(&invoice.payment_hash, InvoiceStatus::Paid)
+                        .settle_invoice(&invoice.payment_hash, *price_nanogrin)
                         .await
                         .is_err()
-                        || self.repo.admit_account(&keys, *price_nanogrin).await.is_err()
                     {
                         return Some(server_error());
                     }
@@ -613,7 +612,7 @@ impl Authority {
                 )),
                 Ok(InvoiceStatus::Expired) => {
                     self.repo
-                        .update_invoice(&invoice.payment_hash, InvoiceStatus::Expired)
+                        .expire_invoice(&invoice.payment_hash)
                         .await
                         .ok();
                     Some(self.new_invoice(processor, &keys, *price_grin, *price_nanogrin).await)

@@ -573,19 +573,6 @@ ON CONFLICT (id) DO NOTHING"#,
         Ok(success)
     }
 
-    /// Admit account
-    async fn admit_account(&self, pub_key: &PublicKey, admission_cost: u64) -> Result<()> {
-        let pub_key = pub_key.to_hex();
-        sqlx::query(
-            "UPDATE account SET is_admitted = TRUE, balance = balance - $1 WHERE pubkey = $2",
-        )
-        .bind(admission_cost as i64)
-        .bind(pub_key)
-        .execute(&self.conn_write)
-        .await?;
-        Ok(())
-    }
-
     /// Gets if the account is admitted and balance
     async fn get_account_balance(&self, pub_key: &PublicKey) -> Result<(bool, u64)> {
         let pub_key = pub_key.to_hex();
@@ -602,7 +589,8 @@ ON CONFLICT (id) DO NOTHING"#,
             .await?
             .ok_or(error::Error::SqlxError(RowNotFound))?;
 
-        Ok((result.0, result.1 as u64))
+        // An earlier version could overcharge an account below zero.
+        Ok((result.0, result.1.max(0) as u64))
     }
 
     /// Update account balance
@@ -659,39 +647,49 @@ ON CONFLICT (id) DO NOTHING"#,
         Ok(())
     }
 
-    /// Update invoice record
-    async fn update_invoice(&self, payment_hash: &str, status: InvoiceStatus) -> Result<String> {
-        debug!("Payment Hash: {}", payment_hash);
-        let query = "SELECT pubkey, status, amount FROM invoice WHERE payment_hash=$1;";
-        let (pubkey, prev_invoice_status, amount) =
-            sqlx::query_as::<_, (String, InvoiceStatus, i64)>(query)
+    /// Settle a paid invoice and admit its account
+    async fn settle_invoice(&self, payment_hash: &str, admission_cost: u64) -> Result<String> {
+        let mut tx = self.conn_write.begin().await?;
+        // The row lock serializes concurrent settlements of one invoice.
+        let (pubkey, status, amount) = sqlx::query_as::<_, (String, InvoiceStatus, i64)>(
+            "SELECT pubkey, status, amount FROM invoice WHERE payment_hash=$1 FOR UPDATE",
+        )
+        .bind(payment_hash)
+        .fetch_optional(&mut tx)
+        .await?
+        .ok_or(error::Error::SqlxError(RowNotFound))?;
+
+        if status != InvoiceStatus::Paid {
+            sqlx::query("UPDATE invoice SET status=$1, confirmed_at = now() WHERE payment_hash=$2")
+                .bind(InvoiceStatus::Paid)
                 .bind(payment_hash)
-                .fetch_optional(&self.conn_write)
-                .await?
-                .ok_or(error::Error::SqlxError(RowNotFound))?;
+                .execute(&mut tx)
+                .await?;
+            // GREATEST(balance, 0) also repairs accounts an earlier version
+            // charged more than once.
+            sqlx::query(
+                "UPDATE account SET balance = GREATEST(balance, 0) + CASE WHEN is_admitted THEN $1 ELSE GREATEST($1 - $2, 0) END, \
+                 is_admitted = TRUE WHERE pubkey = $3",
+            )
+            .bind(amount)
+            .bind(admission_cost as i64)
+            .bind(&pubkey)
+            .execute(&mut tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(pubkey)
+    }
 
-        // If the invoice is paid update the confirmed at timestamp
-        let query = if status.eq(&InvoiceStatus::Paid) {
-            "UPDATE invoice SET status=$1, confirmed_at = now() WHERE payment_hash=$2;"
-        } else {
-            "UPDATE invoice SET status=$1 WHERE payment_hash=$2;"
-        };
-
-        sqlx::query(query)
-            .bind(&status)
+    /// Mark an unpaid invoice as expired
+    async fn expire_invoice(&self, payment_hash: &str) -> Result<()> {
+        sqlx::query("UPDATE invoice SET status=$1 WHERE payment_hash=$2 AND status=$3")
+            .bind(InvoiceStatus::Expired)
             .bind(payment_hash)
+            .bind(InvoiceStatus::Unpaid)
             .execute(&self.conn_write)
             .await?;
-
-        if prev_invoice_status.eq(&InvoiceStatus::Unpaid) && status.eq(&InvoiceStatus::Paid) {
-            sqlx::query("UPDATE account SET balance = balance + $1 WHERE pubkey = $2")
-                .bind(amount)
-                .bind(&pubkey)
-                .execute(&self.conn_write)
-                .await?;
-        }
-
-        Ok(pubkey)
+        Ok(())
     }
 
     /// Get the most recent invoice for a given pubkey
@@ -700,7 +698,7 @@ ON CONFLICT (id) DO NOTHING"#,
         let query = r#"
 SELECT amount, payment_hash, description, invoice
 FROM invoice
-WHERE pubkey = $1
+WHERE pubkey = $1 AND status = 'Unpaid'
 ORDER BY created_at DESC
 LIMIT 1;
         "#;

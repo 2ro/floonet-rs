@@ -9,15 +9,12 @@ use crate::repo::postgres::{PostgresPool, PostgresRepo};
 use crate::repo::sqlite::SqliteRepo;
 use crate::repo::NostrRepo;
 use crate::server::NostrMetrics;
-use governor::clock::Clock;
-use governor::{Quota, RateLimiter};
 use log::LevelFilter;
 use r2d2;
 use sqlx::pool::PoolOptions;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
 
@@ -120,18 +117,6 @@ pub async fn db_writer(
     // Make a copy of the whitelist
     let whitelist = &settings.authorization.pubkey_whitelist.clone();
 
-    // get rate limit settings
-    let rps_setting = settings.limits.messages_per_sec;
-    let mut most_recent_rate_limit = Instant::now();
-    let mut lim_opt = None;
-    let clock = governor::clock::QuantaClock::default();
-    if let Some(rps) = rps_setting {
-        if rps > 0 {
-            info!("Enabling rate limits for event creation ({}/sec)", rps);
-            let quota = core::num::NonZeroU32::new(rps * 60).unwrap();
-            lim_opt = Some(RateLimiter::direct(Quota::per_minute(quota)));
-        }
-    }
     // create a client if GRPC is enabled.
     // Check with externalized event admitter service, if one is defined.
     let mut grpc_client = if let Some(svr) = settings.grpc.event_admission_server {
@@ -155,8 +140,7 @@ pub async fn db_writer(
         if next_event.is_none() {
             break;
         }
-        // track if an event write occurred; this is used to
-        // update the rate limiter
+        // track if an event write occurred; only those are charged for
         let mut event_write = false;
         let subm_event = next_event.unwrap();
         let event = subm_event.event;
@@ -431,7 +415,6 @@ pub async fn db_writer(
             }
         }
 
-        // use rate limit, if defined, and if an event was actually written.
         if event_write {
             // If pay to relay is diabaled or the cost per event is 0
             // No need to update user balance
@@ -442,25 +425,6 @@ pub async fn db_writer(
                     let pubkey = crate::utils::parse_pubkey(&event.pubkey)?;
                     repo.update_account_balance(&pubkey, false, cost_per_event)
                         .await?;
-                }
-            }
-            if let Some(ref lim) = lim_opt {
-                if let Err(n) = lim.check() {
-                    let wait_for = n.wait_time_from(clock.now());
-                    // check if we have recently logged rate
-                    // limits, but print out a message only once
-                    // per second.
-                    if most_recent_rate_limit.elapsed().as_secs() > 10 {
-                        warn!(
-                            "rate limit reached for event creation (sleep for {:?}) (suppressing future messages for 10 seconds)",
-                            wait_for
-                        );
-                        // reset last rate limit message
-                        most_recent_rate_limit = Instant::now();
-                    }
-                    // block event writes, allowing them to queue up
-                    thread::sleep(wait_for);
-                    continue;
                 }
             }
         }

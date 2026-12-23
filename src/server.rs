@@ -481,6 +481,9 @@ p{{color:#9A988F;margin:8px 0}}
                 payment_message = PaymentMessage::NewAccount(pubkey.clone());
             }
 
+            // Listen before asking, so the reply cannot be missed
+            let mut payment_rx = payment_tx.subscribe();
+
             // Send message on payment channel requesting invoice
             if payment_tx.send(payment_message).is_err() {
                 warn!("Could not send payment tx");
@@ -493,7 +496,8 @@ p{{color:#9A988F;margin:8px 0}}
 
             // wait for message with invoice back that matched the pub key
             let mut invoice_info: Option<InvoiceInfo> = None;
-            while let Ok(msg) = payment_tx.subscribe().recv().await {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while let Ok(Ok(msg)) = tokio::time::timeout_at(deadline, payment_rx.recv()).await {
                 match msg {
                     PaymentMessage::Invoice(m_pubkey, m_invoice_info) => {
                         if m_pubkey == pubkey.clone() {
@@ -536,6 +540,22 @@ p{{color:#9A988F;margin:8px 0}}
                 qr_code = "Could not render image".to_string();
             }
 
+            let amount = settings.pay_to_relay.admission_cost;
+            let (admission_fee, payment_text) =
+                if settings.pay_to_relay.processor == payment::Processor::GoblinPay {
+                    let url = invoice_info
+                        .bolt11
+                        .replace('&', "&amp;")
+                        .replace('"', "&quot;")
+                        .replace('<', "&lt;");
+                    (
+                        format!("{} GRIN", amount as f64 / 1e9),
+                        format!(r#"<a href="{url}">{url}</a>"#),
+                    )
+                } else {
+                    (format!("{amount} sats"), invoice_info.bolt11.clone())
+                };
+
             let html_result = format!(
                 r#"
 <!DOCTYPE html>
@@ -577,7 +597,7 @@ p{{color:#9A988F;margin:8px 0}}
   <body>
     <div style="width:75%;">
       <h3>
-        To use this relay, an admission fee of {} sats is required. By paying the fee, you agree to the <a href='terms'>terms</a>.
+        To use this relay, an admission fee of {} is required. By paying the fee, you agree to the <a href='terms'>terms</a>.
       </h3>
     </div>
     <div>
@@ -616,9 +636,9 @@ p{{color:#9A988F;margin:8px 0}}
   }}
 </script>
 "#,
-                settings.pay_to_relay.admission_cost,
+                admission_fee,
                 qr_code,
-                invoice_info.bolt11,
+                payment_text,
                 pubkey,
                 invoice_info.bolt11
             );
@@ -1221,6 +1241,14 @@ async fn nostr_server(
             sub_lim_opt = Some(RateLimiter::direct(quota));
         }
     }
+    // event publishing rate limiting. This is per connection and applied
+    // before the shared write queue, so a busy client only slows itself.
+    let mut event_lim_opt = None;
+    if let Some(rps) = settings.limits.messages_per_sec {
+        if let Some(per_min) = core::num::NonZeroU32::new(rps.saturating_mul(60)) {
+            event_lim_opt = Some(RateLimiter::direct(Quota::per_minute(per_min)));
+        }
+    }
     // Use the remote IP as the client identifier
     let cid = conn.get_client_prefix();
     // Create a channel for receiving query results from the database.
@@ -1446,6 +1474,9 @@ async fn nostr_server(
                                     // queued for persistence.
                                     match admission.check(&e, conn.auth_pubkey().map(String::as_str)) {
                                         Decision::Allow => {
+                                            if let Some(ref lim) = event_lim_opt {
+                                                lim.until_ready_with_jitter(jitter).await;
+                                            }
                                             // Write this to the database.
                                             let auth_pubkey = conn.auth_pubkey().and_then(|pubkey| hex::decode(pubkey).ok());
                                             let submit_event = SubmittedEvent {

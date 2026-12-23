@@ -14,8 +14,8 @@ use hyper::{Body, Client, Request, Server, StatusCode};
 use secp256k1::{KeyPair, Secp256k1, XOnlyPublicKey};
 use serde_json::{json, Value};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+
+use std::sync::{Arc, Mutex};
 
 mod common;
 
@@ -271,24 +271,20 @@ async fn nip11_and_landing_are_payment_free() -> Result<()> {
 }
 
 /// Minimal fake GoblinPay: POST /invoice and GET /invoice/{id}, with a
-/// shared "paid" flag the test flips.
-async fn fake_goblinpay(paid: Arc<AtomicBool>) -> Result<String> {
+/// status the test sets.
+async fn fake_goblinpay(status: Arc<Mutex<&'static str>>) -> Result<String> {
     let make_svc = make_service_fn(move |_conn| {
-        let paid = paid.clone();
+        let status = status.clone();
         async move {
             Ok::<_, Infallible>(service_fn(move |req: Request<Body>| {
-                let paid = paid.clone();
+                let status = status.clone();
                 async move {
                     let authed = req
                         .headers()
                         .get("Authorization")
                         .and_then(|v| v.to_str().ok())
                         == Some("Bearer test-gp-token");
-                    let status = if paid.load(Ordering::SeqCst) {
-                        "paid"
-                    } else {
-                        "open"
-                    };
+                    let status = *status.lock().unwrap();
                     let response = if !authed {
                         hyper::Response::builder()
                             .status(401)
@@ -324,8 +320,8 @@ async fn fake_goblinpay(paid: Arc<AtomicBool>) -> Result<String> {
 
 #[tokio::test]
 async fn paid_names_require_confirmed_goblinpay_payment() -> Result<()> {
-    let paid = Arc::new(AtomicBool::new(false));
-    let gp_url = fake_goblinpay(paid.clone()).await?;
+    let invoice_status = Arc::new(Mutex::new("open"));
+    let gp_url = fake_goblinpay(invoice_status.clone()).await?;
 
     let data_dir = temp_data_dir("paid");
     let relay = {
@@ -361,8 +357,14 @@ async fn paid_names_require_confirmed_goblinpay_payment() -> Result<()> {
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
     assert_eq!(body["invoice_id"], json!("inv-test-1"));
 
-    // Payment confirms on chain (GoblinPay now reports paid): claim works.
-    paid.store(true, Ordering::SeqCst);
+    // Received but not confirmed yet: still refused, on the same invoice.
+    *invoice_status.lock().unwrap() = "paid";
+    let (status, body) = register(&base, Some(&alice), "ada", &alice.pubkey_hex).await?;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(body["invoice_id"], json!("inv-test-1"));
+
+    // Payment confirms on chain: claim works.
+    *invoice_status.lock().unwrap() = "confirmed";
     let (status, body) = register(&base, Some(&alice), "ada", &alice.pubkey_hex).await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["nip05"], json!("ada@names.example"));

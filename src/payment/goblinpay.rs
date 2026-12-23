@@ -9,8 +9,9 @@
 //!   Grin payment (GoblinPay, manual slatepack, or a `grin1` address if
 //!   the operator enabled that method).
 //! * `GET /invoice/{id}` returns the invoice's current status
-//!   (`open` / `paid` / `expired`); GoblinPay marks it paid only after
-//!   the payment confirms on chain (payment proof held server-side).
+//!   (`open` -> `paid` -> `confirmed`, or `expired`). `paid` only means the
+//!   payment was received; `confirmed` means it reached GoblinPay's required
+//!   on-chain depth, and is the only status that grants anything here.
 //!
 //! Mapping onto the relay's invoice model: `payment_hash` holds the
 //! GoblinPay `invoice_id`, and the `invoice` column (named `bolt11` in
@@ -31,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use async_trait::async_trait;
 use std::str::FromStr;
+use tracing::warn;
 
 use crate::error::Error;
 
@@ -80,12 +82,18 @@ impl GoblinPayPaymentProcessor {
         }
     }
 
-    fn status_from(&self, status: &str) -> InvoiceStatus {
+    fn status_from(status: &str) -> InvoiceStatus {
         match status {
-            "paid" => InvoiceStatus::Paid,
-            "open" => InvoiceStatus::Unpaid,
-            // Unknown statuses are treated as expired: fail closed.
-            _ => InvoiceStatus::Expired,
+            "confirmed" => InvoiceStatus::Paid,
+            "expired" => InvoiceStatus::Expired,
+            // `paid` is received but not yet confirmed: keep waiting.
+            "open" | "paid" => InvoiceStatus::Unpaid,
+            // Fail closed, and keep the invoice: replacing it could ask the
+            // user to pay twice.
+            other => {
+                warn!("unknown goblinpay invoice status: {other:?}");
+                InvoiceStatus::Unpaid
+            }
         }
     }
 }
@@ -127,13 +135,13 @@ impl PaymentProcessor for GoblinPayPaymentProcessor {
             bolt11: invoice.pay_url,
             amount,
             memo,
-            status: self.status_from(&invoice.status),
+            status: Self::status_from(&invoice.status),
             confirmed_at: None,
         })
     }
 
-    /// Ask GoblinPay for the invoice's current status. GoblinPay only
-    /// reports `paid` after the Grin payment confirmed on chain.
+    /// Ask GoblinPay for the invoice's current status. Reads as
+    /// [`InvoiceStatus::Paid`] only once the payment confirmed on chain.
     async fn check_invoice(&self, payment_hash: &str) -> Result<InvoiceStatus, Error> {
         // The id is server-generated, but never let a crafted value alter
         // the request path.
@@ -161,6 +169,21 @@ impl PaymentProcessor for GoblinPayPaymentProcessor {
         }
         let body = hyper::body::to_bytes(res.into_body()).await?;
         let invoice: InvoiceResponse = serde_json::from_slice(&body)?;
-        Ok(self.status_from(&invoice.status))
+        Ok(Self::status_from(&invoice.status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_confirmed_counts_as_paid() {
+        let status = GoblinPayPaymentProcessor::status_from;
+        assert_eq!(status("confirmed"), InvoiceStatus::Paid);
+        assert_eq!(status("open"), InvoiceStatus::Unpaid);
+        assert_eq!(status("paid"), InvoiceStatus::Unpaid);
+        assert_eq!(status("expired"), InvoiceStatus::Expired);
+        assert_eq!(status("something-new"), InvoiceStatus::Unpaid);
     }
 }
