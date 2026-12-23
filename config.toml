@@ -71,7 +71,8 @@ remote_ip_header = "x-real-ip"
 reject_future_seconds = 1800
 
 [limits]
-# Limit events created per second (server-wide, averaged over a minute).
+# Limit events published per second by each client connection (averaged over
+# a minute). A connection over its limit is slowed down; others are not.
 messages_per_sec = 5
 
 # Limit client subscriptions created per minute.
@@ -204,7 +205,7 @@ limit_scrapers = false
 [pay_to_relay]
 # Upstream pay-to-relay admission. You normally do NOT edit this
 # section: setting goblinpay.pay_mode = "write" configures it for
-# GoblinPay automatically. It remains available for operators who want
+# GoblinPay automatically, sign_ups included, so users can pay at /join. It remains available for operators who want
 # the upstream Lightning processors instead.
 #enabled = false
 #processor = "GoblinPay"

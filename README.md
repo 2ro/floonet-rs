@@ -155,7 +155,7 @@ Or keep secrets out of the file entirely and use the environment:
   send the user straight to the pay page and retry.
 * **`pay_mode = "write"`**: publishing requires a paid admission; the
   relay reuses its pay-to-relay account model with GoblinPay as the
-  payment processor.
+  payment processor. Users pay at `/join`, which this mode opens.
 * A GoblinPay webhook may POST `{"invoice_id": ...}` to `/goblinpay` to
   speed things up; the relay always re-verifies the invoice with the
   GoblinPay server before admitting anything, so a forged webhook cannot

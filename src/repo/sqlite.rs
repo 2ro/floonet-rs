@@ -18,6 +18,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
 use rusqlite::types::ToSql;
 use rusqlite::OpenFlags;
+use rusqlite::TransactionBehavior;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -755,25 +756,6 @@ impl NostrRepo for SqliteRepo {
         Ok(true)
     }
 
-    /// Admit account
-    async fn admit_account(&self, pub_key: &PublicKey, admission_cost: u64) -> Result<()> {
-        let pub_key = pub_key.to_hex();
-        let mut conn = self.write_pool.get()?;
-        let pub_key = pub_key.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let tx = conn.transaction()?;
-            {
-                let query = "UPDATE account SET is_admitted = TRUE, tos_accepted_at =  strftime('%s','now'), balance = balance - ?1 WHERE pubkey=?2;";
-                let mut stmt = tx.prepare(query)?;
-                stmt.execute(params![admission_cost, pub_key])?;
-            }
-            tx.commit()?;
-            let ok: Result<()> = Ok(());
-            ok
-        })
-            .await?
-    }
-
     /// Gets if the account is admitted and balance
     async fn get_account_balance(&self, pub_key: &PublicKey) -> Result<(bool, u64)> {
         let pub_key = pub_key.to_hex();
@@ -785,7 +767,8 @@ impl NostrRepo for SqliteRepo {
             let mut stmt = tx.prepare_cached(query)?;
             let fields = stmt.query_row(params![pub_key], |r| {
                 let is_admitted: bool = r.get(0)?;
-                let balance: u64 = r.get(1)?;
+                // An earlier version could overcharge an account below zero.
+                let balance = r.get::<_, i64>(1)?.max(0) as u64;
                 // create a tuple since we can't throw non-rusqlite errors in this closure
                 Ok((is_admitted, balance))
             })?;
@@ -846,52 +829,48 @@ impl NostrRepo for SqliteRepo {
         Ok(())
     }
 
-    /// Update invoice record
-    async fn update_invoice(&self, payment_hash: &str, status: InvoiceStatus) -> Result<String> {
+    /// Settle a paid invoice and admit its account
+    async fn settle_invoice(&self, payment_hash: &str, admission_cost: u64) -> Result<String> {
         let mut conn = self.write_pool.get()?;
         let payment_hash = payment_hash.to_owned();
-
         tokio::task::spawn_blocking(move || {
-            let tx = conn.transaction()?;
-            let pubkey: String;
-            {
-
-                // Get required invoice info for given payment hash
-                let query = "SELECT pubkey, status, amount FROM invoice WHERE payment_hash=?1;";
-                let mut stmt = tx.prepare(query)?;
-                let (pub_key, prev_status, amount) = stmt.query_row(params![payment_hash], |r| {
-                    let pub_key: String = r.get(0)?;
-                    let status: String = r.get(1)?;
-                    let amount: u64 = r.get(2)?;
-
-
-                    Ok((pub_key, status, amount))
-
-                })?;
-
-                // If the invoice is paid update the confirmed_at timestamp
-                let query =  if status.eq(&InvoiceStatus::Paid) {
-                    "UPDATE invoice SET status=?1, confirmed_at = strftime('%s', 'now') WHERE payment_hash=?2;"
-                } else {
-                    "UPDATE invoice SET status=?1 WHERE payment_hash=?2;"
-                };
-                let mut stmt = tx.prepare(query)?;
-                stmt.execute(params![status.to_string(), payment_hash])?;
-
-                // Increase account balance by given invoice amount
-                if prev_status == "Unpaid" && status.eq(&InvoiceStatus::Paid) {
-                    let query =
-                            "UPDATE account SET balance = balance + ?1 WHERE pubkey = ?2;";
-                    let mut stmt = tx.prepare(query)?;
-                    stmt.execute(params![amount, pub_key])?;
-                }
-
-                pubkey = pub_key;
+            // Take the write lock up front, so two concurrent settlements
+            // cannot both read the invoice as unpaid.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (pubkey, amount): (String, u64) = tx.query_row(
+                "SELECT pubkey, amount FROM invoice WHERE payment_hash=?1;",
+                params![payment_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let newly_paid = tx.execute(
+                "UPDATE invoice SET status='Paid', confirmed_at=strftime('%s','now') WHERE payment_hash=?1 AND status!='Paid';",
+                params![payment_hash],
+            )? == 1;
+            if newly_paid {
+                // MAX(balance, 0) also repairs accounts an earlier version
+                // charged more than once.
+                tx.execute(
+                    "UPDATE account SET balance = MAX(balance, 0) + CASE WHEN is_admitted THEN ?1 ELSE MAX(?1 - ?2, 0) END, \
+                     tos_accepted_at = COALESCE(tos_accepted_at, strftime('%s','now')), is_admitted = TRUE WHERE pubkey=?3;",
+                    params![amount, admission_cost, pubkey],
+                )?;
             }
-
             tx.commit()?;
-            let ok: Result<String> = Ok(pubkey);
-            ok
+            Ok(pubkey)
+        })
+        .await?
+    }
+
+    /// Mark an unpaid invoice as expired
+    async fn expire_invoice(&self, payment_hash: &str) -> Result<()> {
+        let conn = self.write_pool.get()?;
+        let payment_hash = payment_hash.to_owned();
+        tokio::task::spawn_blocking(move || {
+            conn.execute(
+                "UPDATE invoice SET status='Expired' WHERE payment_hash=?1 AND status='Unpaid';",
+                params![payment_hash],
+            )?;
+            Ok(())
         })
         .await?
     }

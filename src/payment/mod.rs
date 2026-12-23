@@ -184,7 +184,6 @@ impl Payment {
                         if let Ok(Some(invoice_info)) = self.repo.get_unpaid_invoice(&keys).await {
                             match self.check_invoice_status(&invoice_info.payment_hash).await? {
                                 InvoiceStatus::Paid => {
-                                    self.repo.admit_account(&keys, self.settings.pay_to_relay.admission_cost).await?;
                                     self.payment_tx.send(PaymentMessage::AccountAdmitted(pubkey)).ok();
                                 }
                                 _ => {
@@ -198,14 +197,8 @@ impl Payment {
                         }
                     }
                     Ok(PaymentMessage::InvoicePaid(payment_hash)) => {
-                        if self.check_invoice_status(&payment_hash).await?.eq(&InvoiceStatus::Paid) {
-                            let pubkey = self.repo
-                                .update_invoice(&payment_hash, InvoiceStatus::Paid)
-                                .await?;
-
-                            let key = crate::utils::parse_pubkey(&pubkey)?;
-                            self.repo.admit_account(&key, self.settings.pay_to_relay.admission_cost).await?;
-                        }
+                        // Settles and admits when paid; safe to repeat.
+                        self.check_invoice_status(&payment_hash).await?;
                     }
                     Ok(_) => {
                         // For this variant nothing need to be done here
@@ -288,13 +281,20 @@ impl Payment {
         Ok(invoice_info)
     }
 
-    /// Check paid status of invoice with LNbits
+    /// Check the invoice with the payment processor and record the result: a
+    /// paid invoice is settled (once) and its account admitted.
     pub async fn check_invoice_status(&self, payment_hash: &str) -> Result<InvoiceStatus, Error> {
         // Check base if passed expiry time
         let status = self.processor.check_invoice(payment_hash).await?;
-        self.repo
-            .update_invoice(payment_hash, status.clone())
-            .await?;
+        match status {
+            InvoiceStatus::Paid => {
+                self.repo
+                    .settle_invoice(payment_hash, self.settings.pay_to_relay.admission_cost)
+                    .await?;
+            }
+            InvoiceStatus::Expired => self.repo.expire_invoice(payment_hash).await?,
+            InvoiceStatus::Unpaid => {}
+        }
 
         Ok(status)
     }

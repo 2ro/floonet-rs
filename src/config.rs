@@ -64,7 +64,7 @@ pub struct Retention {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(unused)]
 pub struct Limits {
-    pub messages_per_sec: Option<u32>, // Artificially slow down event writing to limit disk consumption (averaged over 1 minute)
+    pub messages_per_sec: Option<u32>, // Events each client connection may publish per second (averaged over 1 minute)
     pub subscriptions_per_min: Option<u32>, // Artificially slow down request (db query) creation to prevent abuse (averaged over 1 minute)
     pub db_conns_per_client: Option<u32>, // How many concurrent database queries (not subscriptions) may a client have?
     pub max_blocking_threads: usize,
@@ -342,6 +342,8 @@ impl Settings {
                     // "write" rides the upstream pay-to-relay admission,
                     // with GoblinPay as the payment processor.
                     settings.pay_to_relay.enabled = true;
+                    // Without sign-ups there is no way to get an invoice.
+                    settings.pay_to_relay.sign_ups = true;
                     settings.pay_to_relay.processor = Processor::GoblinPay;
                     settings.pay_to_relay.node_url = settings.goblinpay.url.clone();
                     settings.pay_to_relay.api_secret = settings.goblinpay.api_token.clone();
